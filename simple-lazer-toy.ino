@@ -12,7 +12,7 @@ enum MoveType { STRAIGHT, WAVE, ZIGZAG, SPIRAL, RANDOM_JITTER };
 
 CodeCell myCodeCell;
 Adafruit_PWMServoDriver pca = Adafruit_PWMServoDriver(0x40);
-
+bool isSystemOff = false;
 struct DualBevelConfig {
     uint8_t chLeft = 0, chRight = 1;
     int leftCenterUs = 1500, rightCenterUs = 1500;
@@ -24,7 +24,12 @@ struct DualBevelConfig {
 };
 
 DualBevelConfig mixCfg;
+unsigned long intervals[] = {14400000UL, 21600000UL, 28800000UL, 43200000UL, 0};
+int intervalIndex = 0; // Starts at 4 Hours
+unsigned long PLAY_DURATION = 900000UL; 
 
+unsigned long cycleStartMillis = 0;
+bool isCycleActive = true;
 // State & Timer Variables
 float curSpin = 0, curTilt = 0;
 float targetSpin = 0, targetTilt = 0;
@@ -90,30 +95,69 @@ void setup() {
     pickNewTarget();
 }
 
+void setModeLED(int index) {
+    if (isSystemOff) {
+        myCodeCell.LED(0, 0, 0); // LED Off
+        return;
+    }
+    switch(index) {
+        case 0: myCodeCell.LED(0, 0, 0xFF); break;   // Blue (4h)
+        case 1: myCodeCell.LED(0xFF, 0, 0xFF); break; // Purple (6h)
+        case 2: myCodeCell.LED(0xFF, 0xFF, 0); break; // Yellow (8h)
+        case 3: myCodeCell.LED(0xFF, 0xFF, 0xFF); break; // White (12h)
+    }
+}
+
 void loop() {
     int rate = 50;
     if (myCodeCell.Run(rate)) {
+        unsigned long currentMillis = millis();
         
         // 1. Check for Tap to Toggle
+// 1. Interaction: Tap to cycle modes (4h -> 6h -> 8h -> 12h -> OFF -> 4h)
         if (myCodeCell.Motion_TapDetectorRead()) {
-            isMoving = !isMoving;
-            lastActiveMillis = millis(); // Reset 15m timer on manual tap
+            intervalIndex++;
+            if (intervalIndex > 4) {
+                intervalIndex = 0; // Back to 4h
+                isSystemOff = false;
+            } else if (intervalIndex == 4) {
+                isSystemOff = true;
+            }
+
+            // Visual Feedback
+            if (isSystemOff) {
+                myCodeCell.LED(0xFF, 0, 0); // Flash Red for OFF
+                delay(300);
+                myCodeCell.LED(0, 0, 0);
+            } else {
+                setModeLED(intervalIndex); // Show selected mode color
+                delay(300);
+            }
             
-            if (isMoving) myCodeCell.LED(0, 0xFF, 0); // Green
-            else myCodeCell.LED(0xFF, 0, 0);          // Red
+            cycleStartMillis = currentMillis; 
+            if (isSystemOff) isMoving = false;
+            else isMoving = true; // Start a play session immediately when a timed mode is picked
         }
 
-        // 2. 15-Minute Auto-Stop Logic
-        if (isMoving) {
-            if (millis() - lastActiveMillis >= AUTO_STOP_INTERVAL) {
+        // 2. Interval & Power Management
+        if (!isSystemOff) {
+            unsigned long elapsed = currentMillis - cycleStartMillis;
+            
+            if (elapsed < PLAY_DURATION) {
+                isMoving = true;
+            } else if (elapsed < intervals[intervalIndex]) {
+                // We are in the "Wait" period of the cycle
                 isMoving = false;
-                myCodeCell.LED(0xFF, 0x55, 0); // Orange flash to indicate auto-timeout
-                Serial.println("15m Timeout reached. Shutting down.");
+                myCodeCell.LED(0, 0, 0); // Keep LED off during the long wait
+            } else {
+                // Interval reached! Reset cycle to start playing again
+                cycleStartMillis = currentMillis;
+                isMoving = true;
             }
         }
 
         // 3. Laser & Movement Execution
-        if (isMoving) {
+        if (isMoving && !isSystemOff) {
             digitalWrite(LASER_PIN, HIGH);
             
             // Handle autonomous pathing
@@ -140,17 +184,23 @@ void loop() {
                 static int pause = 0;
                 if (pause++ > rate) { pickNewTarget(); pause = 0; }
             }
+
+            // Keep the mode color on dimly so you know which timer is running
+            setModeLED(intervalIndex);
+
         } else {
-            // STOPPED STATE
+            // Stopped or OFF
             digitalWrite(LASER_PIN, LOW);
+            
+            // Smoothly return to center before detaching
             curSpin = applySmoothing(curSpin, 0, 0.05f);
             curTilt = applySmoothing(curTilt, 0, 0.05f);
             
             if (fabsf(curSpin) < 0.01f && fabsf(curTilt) < 0.01f) {
                 detachServos();
-                myCodeCell.LED(0,0,0); // Clear LED once fully asleep
             } else {
                 writeToServos(curSpin, curTilt);
+         
             }
         }
     }
